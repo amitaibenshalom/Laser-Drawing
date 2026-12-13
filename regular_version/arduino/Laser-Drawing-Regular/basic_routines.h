@@ -39,5 +39,6 @@ void check_dc_motor();
 
 void init_drawing();
 void init_params();
+void stop_motion();
 void reset();
 #endif // BASIC_ROUTINES_H

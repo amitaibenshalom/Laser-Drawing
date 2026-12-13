@@ -60,6 +60,8 @@ Located in `regular_version/arduino/Laser-Drawing-Regular/`, this firmware recei
 ---
 
 ## 🛠️ Maintenance & Troubleshooting
+* **Print recovery** — Deploy the regular-version Python app and Arduino sketch together. The app starts homing automatically after connecting at startup or recovering from an interrupted print. Print becomes available once the Arduino confirms that homing is complete. Visitors can press Print again to start a fresh job from their sketch. **H** or **Clear → Eraser → Pencil** three times can still request homing manually.
+* **Print watchdog** — Python sends a heartbeat while a print is active. The Arduino stops the laser, feed motor, and drawing motion if the heartbeat expires. A print completes when the Arduino confirms that its feed timer expired and the head returned to the origin.
 * **Logs:** Check `regular_version/python/logs/log.txt` for any serial communication dropouts or application errors.
 * **Asset Changes:** To update UI buttons or elements, you can change position and size of almost anything under `ui.py`
 

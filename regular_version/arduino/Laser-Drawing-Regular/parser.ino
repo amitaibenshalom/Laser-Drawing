@@ -9,7 +9,6 @@ byte process_input()
     else if ((input.length() == 2)&&(input.substring(0,2) == "GO")){ is_destination_done = false; Serial.print("going to..."); print_destination(); return 1;}
     else if ((input.length() == 4)&&(input.substring(0,4) == "STOP")) {is_destination_done = true;Serial.println("laser stopped"); return 1;} 
     else if ((input.length() == 3)&&(input.substring(0,3) == "CLB")){set_position(0,0); set_steps(0,0); print_status(); return 1;}
-    else if ((input.length() == 4)&&(input.substring(0,4) == "HOME")){Serial.println("homming..."); homming(); return 1;}  
     else if ((input.length() == 5)&&(input.substring(0,6) == "GO 00")) {set_destination(0,0);is_destination_done = false; Serial.println("going to (0,0)..."); return 1;}
     else if ((input.length() == 9) && (input.substring(0,5) == "POWER")) {read_power(); return 1;}
     else if ((input.length() == 6)&& (input.substring(0,6) == "LED ON")) {laser_on(); Serial.println("laser is ON"); return 1;} 
@@ -18,9 +17,6 @@ byte process_input()
     else if ((input.length() == 10) && (input.substring(0,6) == "DPOWER")) {read_dc_power(); return 1;}
     else if ((input.length() == 10)&& (input.substring(0,10) == "DCMOTOR ON")) {dc_motor_stay_on = true; dc_motor_on(); Serial.println("DC motor is ON"); return 1;} 
     else if ((input.length() == 11)&&(input.substring(0,11) == "DCMOTOR OFF")) {dc_motor_stay_on = false; dc_motor_off(); Serial.println("DC motor is OFF"); return 1;}
-    else if ((input.length() == 5)&&(input.substring(0,5) == START_KEY)) {init_drawing(); return 1;}
-    else if ((input.length() == 6)&&(input.substring(0,6) == PARAMS_KEY)) {init_params(); return 1;}
-    else if ((input.length() == 5)&&(input.substring(0,5) == RESET_KEY)) {reset(); return 1;}
     return 0;
 }
 
@@ -172,19 +168,24 @@ void read_xy() {
 
 // get the input from the serial
 byte get_input() {
-  static int input_len = 0;
-  static char in_char = 0; 
+  static bool discarding_line = false;
 
-  while (Serial.available()) {
-    in_char = (char)Serial.read();
-      if (in_char == '\n' || in_char == '\r' || input_len >= 35) {
-        input_len = 0;
+  // Bound the work per loop even if the host is sending an invalid stream.
+  for (byte count = 0; count < 64 && Serial.available(); ++count) {
+    char character = (char)Serial.read();
+    if (character == '\x18') {  // ASCII CAN cancels a partial command before HELLO.
+      input = "";
+      discarding_line = false;
+    } else if (character == '\n' || character == '\r') {
+      discarding_line = false;
+      if (input.length() > 0)
         return 1;
-      }
-      else {
-        input += in_char;
-        input_len++;
-      }
+    } else if (!discarding_line) {
+      if (character >= ' ' && character <= '~' && input.length() < 35 && input.concat(character))
+        continue;
+      input = "";
+      discarding_line = true;
+    }
   }
   return 0;
 }

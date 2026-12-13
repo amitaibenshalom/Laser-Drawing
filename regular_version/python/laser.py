@@ -4,37 +4,50 @@ Purpose: Handle all the laser functions
 Author: Amitai Ben Shalom
 """
 
-import serial
-import serial.tools.list_ports
-from consts import *
+from enum import Enum, auto
 import time
 
+import serial
+import serial.tools.list_ports
 
-class Laser():
+from consts import *
+
+
+class PrintPhase(Enum):
+    STARTING = auto()
+    SENDING = auto()
+    WAITING_FOR_BATCH = auto()
+    FINISHING = auto()
+
+
+class Laser:
 
     def __init__(self, laser_cutting_pos, laser_cutting_size, logger):
         self.laser_cutting_pos = laser_cutting_pos
         self.laser_cutting_size = laser_cutting_size
         self.logger = logger
 
-        self.drawing = False
-        self.sent_init_params = False
         self.points = []
         self.frame_points = []
         self.index = 0
         self.mode = "user_points"  # user_points OR frame_points - which to send right now
         self.batch_size = POINTS_BATCH_SIZE
 
-        self.last_time_sent_data = time.time()
-        self.waiting_for_ack = False
-        self.drawing_start_time = time.time()
-        self.dc_motor_on = False
-        self.last_dc_motor_time = time.time()
+        self.print_phase = None
+        self.print_deadline = None
+        self.drawing_start_time = None
+        self.next_ping = None
+        self.pong_deadline = None
 
         self.arduino = None
+        self.configured = False
+        self.ready_to_print = False
+        self.print_interrupted = False
         self.next_connection_attempt = 0
+        self.next_hello = None
         self.handshake_deadline = None
-        self.waiting_for_params_ack = False
+        self.waiting_for_config = False
+        self.homing_deadline = None
         self.response_buffer = b""
 
 
@@ -65,20 +78,29 @@ class Laser():
             return None
 
         connection = serial.Serial(port, BAUDRATE, timeout=0, write_timeout=1)
-        self.logger.info("Opened serial port %s. Waiting for READY.", port)
+        self.logger.info("Opened serial port %s", port)
         return connection
 
-    def exist(self):
-        return self.arduino is not None and self.sent_init_params
+    def is_connected(self):
+        return self.arduino is not None and self.configured
+
+    def is_ready(self):
+        return self.is_connected() and self.ready_to_print and not self.print_interrupted
+
+    def is_homing(self):
+        return self.homing_deadline is not None
 
     def disconnect(self, reason):
         self.logger.error("Arduino connection lost: %s", reason)
         connection = self.arduino
         self.arduino = None
-        self.sent_init_params = False
-        self.waiting_for_params_ack = False
+        self.configured = False
+        self.ready_to_print = False
+        self.waiting_for_config = False
+        self.homing_deadline = None
         self.response_buffer = b""
-        if self.drawing:
+        if self.is_drawing():
+            self.print_interrupted = True
             self.end_drawing()
 
         if connection is not None:
@@ -102,202 +124,222 @@ class Laser():
             return line.strip()
 
     def check_connection(self):
-        """Poll the port and startup handshake from the UI loop."""
+        """Poll serial negotiation and homing without blocking the UI."""
         try:
+            now = time.monotonic()
             if self.arduino is None:
-                now = time.monotonic()
                 if now < self.next_connection_attempt:
                     return "NO_ARDUINO"
                 self.next_connection_attempt = now + ARDUINO_RECONNECT_INTERVAL
                 self.arduino = self.open_serial_connection()
                 if self.arduino is None:
                     return "NO_ARDUINO"
-                self.handshake_deadline = time.monotonic() + ARDUINO_READY_TIMEOUT
+                self.next_hello = now
+                self.handshake_deadline = now + ARDUINO_READY_TIMEOUT
 
             response = self.read_response()
-            if self.waiting_for_params_ack:
-                if response == b"OK":
-                    self.waiting_for_params_ack = False
-                    self.sent_init_params = True
-                    self.logger.info("Arduino acknowledged parameters")
-                    return "READY"
-                if response is not None:
-                    self.disconnect(f"Expected parameter acknowledgement, received {response!r}")
-                    return "NO_ARDUINO"
-                if time.monotonic() >= self.handshake_deadline:
-                    self.disconnect("Timed out waiting for parameter acknowledgement")
-                    return "NO_ARDUINO"
-                return "CONNECTING"
+            if not self.configured:
+                status = self.check_handshake(response, now)
+                if status != "HOME_REQUIRED":
+                    return status
 
-            if response == b"READY":
-                self.sent_init_params = False
-                self.send_initial_parameters()
-                self.waiting_for_params_ack = True
-                self.handshake_deadline = time.monotonic() + INIT_PARAMS_TIMEOUT
-                return "CONNECTING"
-
-            if self.exist():
-                if response is not None:
-                    self.logger.error("Unexpected response from Arduino: %r", response)
-                    return "ERROR_UNEXPECTED_RESPONSE"
-                return "READY"
-
-            if time.monotonic() >= self.handshake_deadline:
-                self.disconnect("Timed out waiting for READY")
+            if response == b"BOOT":
+                self.disconnect("Arduino restarted")
                 return "NO_ARDUINO"
-            return "CONNECTING"
+
+            if response is not None and response.startswith(b"FAULT "):
+                self.disconnect(response.decode(errors="replace"))
+                return "NO_ARDUINO"
+
+            if self.is_homing():
+                if response == b"IDLE":
+                    self.homing_deadline = None
+                    self.print_interrupted = False
+                    self.ready_to_print = True
+                    self.logger.info("Arduino completed homing")
+                elif now >= self.homing_deadline:
+                    self.disconnect("Timed out waiting for homing to complete")
+                    return "NO_ARDUINO"
+                else:
+                    return "HOMING"
+
+            if self.is_ready():
+                return "READY"
+            if self.reset():
+                self.logger.info("Started automatic homing after connecting")
+                return "HOMING"
+            return "NO_ARDUINO"
         except OSError as error:
             self.disconnect(error)
             return "NO_ARDUINO"
-    
-    def is_drawing(self):
-        return self.drawing
-    
-    def send_values(self, *values, delay=False, delay_time=0.01):
-        for value in values:
-            encoded_value = f"{value}\n".encode()
-            self.arduino.write(encoded_value)
 
-        if delay:
-            time.sleep(delay_time) # small delay
+    def check_handshake(self, response, now):
+        if self.waiting_for_config:
+            if response in (b"IDLE", b"HOME_REQUIRED"):
+                self.waiting_for_config = False
+                self.configured = True
+                self.ready_to_print = response == b"IDLE"
+                return "READY" if self.is_ready() else "HOME_REQUIRED"
+            if response is not None and response.startswith(b"FAULT "):
+                self.disconnect(f"Arduino rejected parameters: {response!r}")
+                return "NO_ARDUINO"
+        elif response == b"READY":
+            self.send_initial_parameters()
+            self.waiting_for_config = True
+            self.handshake_deadline = time.monotonic() + ARDUINO_COMMAND_TIMEOUT
+            return "CONNECTING"
+        elif now >= self.next_hello and now < self.handshake_deadline:
+            # ASCII CAN discards a partial command left by the previous connection.
+            self.send_values("\x18HELLO")
+            self.next_hello = now + ARDUINO_HELLO_INTERVAL
+
+        if now >= self.handshake_deadline:
+            self.disconnect("Timed out waiting for Arduino handshake")
+            return "NO_ARDUINO"
+        return "CONNECTING"
+
+    def is_drawing(self):
+        return self.print_phase is not None
+
+    def send_values(self, *values):
+        for value in values:
+            self.arduino.write(f"{value}\n".encode())
 
     def send_initial_parameters(self):
         self.logger.info("Sending initial parameters for Arduino")
-
         x, y = self.laser_cutting_pos
         width, height = self.laser_cutting_size
-        self.send_values("PARAMS")
-        self.send_values(x, y, x + width, y + height, delay=True)
-        self.send_values(LASER_POWER, FRAME_POWER, LASER_OFF_RATE, LASER_ON_RATE, FRAME_RATE, MAX_DC_MOTOR_TIME * 1000, delay=True)
+        self.send_values(
+            "PARAMS", x, y, x + width, y + height, LASER_POWER, FRAME_POWER,
+            LASER_OFF_RATE, LASER_ON_RATE, FRAME_RATE, round(MAX_DC_MOTOR_TIME * 1000),
+        )
 
     def reset(self):
-        if not self.exist():
+        if not self.is_connected() or self.is_homing():
             return False
         try:
             self.send_values("RESET")
+            self.end_drawing()
+            self.ready_to_print = False
+            self.homing_deadline = time.monotonic() + ARDUINO_HOMING_TIMEOUT
             return True
         except OSError as error:
             self.disconnect(error)
             return False
 
     def init_drawing(self, points, frame_points):
-        if not self.exist():
+        if not self.is_ready():
             return False
+        self.print_phase = PrintPhase.STARTING
+        self.ready_to_print = False
+        self.points = points
+        self.frame_points = frame_points
         try:
             self.send_values("START")
+            self.drawing_start_time = time.monotonic()
+            self.print_deadline = self.drawing_start_time + ARDUINO_COMMAND_TIMEOUT
+            return True
         except OSError as error:
             self.disconnect(error)
             return False
 
-        self.points = points
-        self.frame_points = frame_points
-        self.drawing = True
-        self.drawing_start_time = time.time()
-        self.waiting_for_ack = False
-        self.dc_motor_on = False
-        self.mode = "user_points"
-        self.logger.info("Started drawing...")
-        return True
+    def check_on_laser(self):
+        if not self.is_drawing():
+            return "NOT_DRAWING"
+        try:
+            response = self.read_response()
+            now = time.monotonic()
+            if response is not None and response.startswith(b"FAULT "):
+                self.disconnect(response.decode(errors="replace"))
+                return "NO_ARDUINO"
 
-    def get_status(self):
-        line = self.read_response()
-        if line == b"READY":
-            self.disconnect("Arduino restarted during a drawing")
-            return "ERROR_ARDUINO_DISCONNECTED"
-
-        # Waiting for Arduino ACK (ack of finishing drawing the batch)
-        if self.waiting_for_ack:
-            if line is not None:
-                if line == b"OK":
-                    self.waiting_for_ack = False
-                    self.last_time_sent_data = None
+            if self.print_phase == PrintPhase.STARTING:
+                if response == b"STARTED":
+                    self.print_phase = PrintPhase.SENDING
+                    self.print_deadline = None
+                    self.next_ping = now
+                    response = None
+                    self.logger.info("Arduino started the print")
+                elif response not in (None, b"PONG"):
+                    self.disconnect(f"Expected STARTED, received {response!r}")
+                    return "NO_ARDUINO"
+                elif now >= self.print_deadline:
+                    self.disconnect("Timed out waiting for STARTED")
+                    return "NO_ARDUINO"
                 else:
-                    return "ERROR_UNEXPECTED_RESPONSE"
+                    return "DRAWING"
 
-            elif time.time() - self.last_time_sent_data > ARDUINO_DRAWING_BATCH_TIMEOUT:
-                self.send_values("RESET")
-                return "RESET"  # timeout error, abort
-            
-            else:
-                return "ACK"  # waiting for arduino to acknowlage batch
-            
-        if self.dc_motor_on:
-            if time.time() - self.last_dc_motor_time > MAX_DC_MOTOR_TIME:
-                self.dc_motor_on = False
+            if self.print_phase == PrintPhase.FINISHING and response == b"DONE":
+                self.logger.info("Arduino finished the print in %.1f seconds", now - self.drawing_start_time)
+                self.end_drawing()
+                self.ready_to_print = True
                 return "SUCCESS"
-            return "DC_MOTOR"  # dc motor still on
 
+            if self.print_phase == PrintPhase.WAITING_FOR_BATCH and response == b"OK":
+                self.print_phase = PrintPhase.SENDING
+                self.print_deadline = None
+                response = None
+
+            if self.print_deadline is not None and now >= self.print_deadline:
+                self.disconnect(f"Timed out in print phase {self.print_phase.name}")
+                return "NO_ARDUINO"
+
+            if response == b"PONG":
+                self.pong_deadline = None
+            elif response is not None:
+                self.disconnect(f"Unexpected response during print: {response!r}")
+                return "NO_ARDUINO"
+
+            # Keep one heartbeat in flight so a silent Arduino stops receiving pings.
+            if self.pong_deadline is not None:
+                if now >= self.pong_deadline:
+                    self.disconnect("Timed out waiting for Arduino heartbeat reply")
+                    return "NO_ARDUINO"
+            elif now >= self.next_ping:
+                self.send_values("PING")
+                self.next_ping = now + ARDUINO_HEARTBEAT_INTERVAL
+                self.pong_deadline = now + ARDUINO_HEARTBEAT_TIMEOUT
+
+            if self.print_phase == PrintPhase.SENDING:
+                self.send_next_batch()
+
+            return "DRAWING"
+        except OSError as error:
+            self.disconnect(error)
+            return "NO_ARDUINO"
+
+    def send_next_batch(self):
         points = self.points if self.mode == "user_points" else self.frame_points
-
         if self.index >= len(points):
-            # D_DONE means finished drawing the points of the user (without frame), now start sending frame points
-            # F_DONE means finished all drawing (user points + frame), now start DC motor
-            status = "D_DONE" if self.mode == "user_points" else "F_DONE"
-            self.send_values(status)  # drawing done or frame done
-
-            if status == "D_DONE":
+            if self.mode == "user_points":
+                self.send_values("D_DONE")
                 self.mode = "frame_points"
                 self.index = 0
-            
-            elif status == "F_DONE":
-                total_time = f"{(time.time() - self.drawing_start_time):.1f}"
-                self.logger.error(f"Finished drawing in {total_time} seconds")
-                # finished drawing (user points + frame), now start DC motor
-                self.dc_motor_on = True
-                self.last_dc_motor_time = time.time()
+            else:
+                self.send_values("F_DONE")
+                self.print_phase = PrintPhase.FINISHING
+                self.print_deadline = time.monotonic() + ARDUINO_FINISH_TIMEOUT
+            return
 
-            self.waiting_for_ack = False
-            return status  # done points list (user points or frame points)
-        
-        batch = points[self.index:self.index + self.batch_size]  # get batch and send it
+        batch = points[self.index:self.index + self.batch_size]
         for point in batch:
             if point is None:
                 self.send_values("None")
             else:
                 x, y = point
-                self.send_values(f"{x},{y}")
+                self.send_values(f"{x:.6f},{y:.6f}")
 
-        self.send_values("B_DONE")  # batch done
-        self.index += self.batch_size
-        self.waiting_for_ack = True
-        self.last_time_sent_data = time.time()
-        return "ACK"  # waiting for arduino to acknowlage batch
+        self.send_values("B_DONE")
+        self.index += len(batch)
+        self.print_phase = PrintPhase.WAITING_FOR_BATCH
+        self.print_deadline = time.monotonic() + ARDUINO_DRAWING_BATCH_TIMEOUT
 
     def end_drawing(self):
-        self.drawing = False
+        self.print_phase = None
+        self.print_deadline = None
         self.points.clear()
         self.frame_points.clear()
         self.index = 0
         self.mode = "user_points"
-        self.waiting_for_ack = False
-        self.dc_motor_on = False
-
-    def check_on_laser(self):
-        if not self.exist():
-            return "NO_ARDUINO"
-        
-        if not self.drawing:
-            return "NOT_DRAWING"
-        
-        try:
-            status = self.get_status()
-
-            if status in ["ERROR_UNEXPECTED_RESPONSE", "ERROR_ARDUINO_DISCONNECTED", "RESET", "SUCCESS"]:
-                return status
-            
-            return "DRAWING"
-        
-        except OSError as error:
-            self.disconnect(error)
-            return "ERROR_ARDUINO_DISCONNECTED"
-        
-
-            
-        
-
-
-        
-            
-
-
-                
+        self.next_ping = None
+        self.pong_deadline = None

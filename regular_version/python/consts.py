@@ -7,7 +7,12 @@ import os
 # serial communication values
 BAUDRATE = 115200
 ARDUINO_RECONNECT_INTERVAL = 5  # seconds between reconnect attempts
-ARDUINO_READY_TIMEOUT = 15  # seconds to allow startup and homing before READY
+ARDUINO_READY_TIMEOUT = 15  # seconds to allow the Arduino to boot and answer HELLO
+ARDUINO_HELLO_INTERVAL = 1
+ARDUINO_HEARTBEAT_INTERVAL = 0.25
+ARDUINO_HEARTBEAT_TIMEOUT = 1
+ARDUINO_COMMAND_TIMEOUT = 2
+ARDUINO_HOMING_TIMEOUT = 15
 
 # screen dimensions
 VIEWPORT = (1920 * 0.7, 1080 * 0.7)  # default viewport size
@@ -60,7 +65,7 @@ IDLE_TIME = 180  # seconds
 
 # laser values
 ARDUINO_DRAWING_BATCH_TIMEOUT = 20  # for each batch of points, wait at most this time for the laser to draw
-INIT_PARAMS_TIMEOUT = 2  # ack for params timeout
+ARDUINO_FINISH_TIMEOUT = 20  # seconds to wait for feed and return to finish
 POINTS_BATCH_SIZE = 8  # each time send this many points to the laser to draw
 
 LASER_POWER = 255  # (0 <= x <= 255)
@@ -75,9 +80,7 @@ LASER_BOARD_SIZE = [83.0, 83.0]  # size of the board in mm
 
 # on-screen messages
 ERROR_LASER_DISCONNECTED = "Laser unavailable. Retrying connection..."
-ERROR_UNEXPECTED_ARDUINO_RESPONSE = "Unexpected response from Laser! Consider restarting program"
 REPEAT_MODE_ON_MESSAGE = "Repeat mode ON: The laser will draw the same drawing again, touch screen to stop."
 
 # homming values
 FORCE_HOMMING_AFTER_N_DRAWS = 50  # force homming after this many drawings (to prevent misalignment)
-HOMMING_TIME = 9  # seconds to wait for homming to finish

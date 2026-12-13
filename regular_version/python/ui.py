@@ -67,7 +67,6 @@ class Ui:
         self.on_screen_message = None  # message to show on screen, this is used for messages that are not related to Arduino errors, such as repeat mode message
         self.last_touch_idle = 0  # idle stopwatch
         self.empty_notification = [False, 0]  # if clicked on drawing with empty drawing, [1] = init time when showed notification
-        self.homming_notification = [False, 0]  # if arduino is homming right now, [1] = init time when showed notification
         self.buttons_clicked_in_a_row = []  # for detecting hidden combos of button clicks (currently for homming)
         self.repeat = [False, 0]  # for testing laser multiple times automatcially (press R to turn on/off) - [1] = number of drawings already repeated.
         self.drawings_counter = 0  # counts how many times the laser drew - for homming after certain number of drawings (FORCE_HOMMING_AFTER_N_DRAWS)
@@ -144,7 +143,7 @@ class Ui:
             self.buttons["drop"].current_image = self.buttons["drop"].image
             self.buttons["square"].current_image = self.buttons["square"].image_clicked
 
-        if not self.laser.exist() or self.laser.is_drawing() or self.homming_notification[0]:
+        if not self.laser.is_ready():
             self.buttons["print"].current_image = self.buttons["print"].another_image
 
         for name, button in self.buttons.items():
@@ -158,11 +157,8 @@ class Ui:
                 self.empty_notification[0] = False
 
     def render_homming_notification(self):
-        if self.homming_notification[0]:
-            if time.time() - self.homming_notification[1] <= HOMMING_TIME: 
-                self.asset_loader.render(self.screen, "homming_notification")
-            else:
-                self.homming_notification[0] = False
+        if self.laser.is_homing():
+            self.asset_loader.render(self.screen, "homming_notification")
 
     def check_idle(self):
         if time.time() - self.last_touch_idle > IDLE_TIME and not self.repeat[0]:
@@ -235,6 +231,8 @@ class Ui:
         self.points.clear()
 
     def repeat_mode_on(self):
+        if not self.laser.is_ready() and not self.laser.is_drawing():
+            return
         self.repeat = [True, 0]
         self.on_screen_message = REPEAT_MODE_ON_MESSAGE
 
@@ -242,20 +240,18 @@ class Ui:
         self.repeat = [False, 0]
         self.on_screen_message = None
 
-    def homming(self, alert=True):
-        if not self.laser.exist():
+    def homming(self):
+        if not self.laser.is_connected() or self.laser.is_homing():
             return
+        was_drawing = self.laser.is_drawing()
         if not self.laser.reset():
             self.show_laser_disconnected()
             return
 
         self.logger.info("Sent homming command to laser")
-
-        if alert:
-            self.homming_notification[0] = True
-            self.homming_notification[1] = time.time()
-
-        self.laser.end_drawing()
+        if was_drawing:
+            self.repeat_mode_off()
+        self.arduino_error_message = None
         self.show_estimated_time = False
 
     def detect_hidden_homming_combo(self):
@@ -270,15 +266,7 @@ class Ui:
             self.buttons_clicked_in_a_row = []  # reset the button combo tracker
 
     def send_to_laser(self, save_image=True, alert_empty=True):
-        if not self.laser.exist():
-            self.logger.error("Error: No Arduino is connected, skipping")
-            return
-        
-        if self.homming_notification[0]:  # if currently homming, don't allow sending to laser
-            self.logger.error("Clicked on print button while homming, skipping")
-            return
-            
-        if self.laser.is_drawing():
+        if not self.laser.is_ready():
             return
         
         if alert_empty and len(self.points) == 0:
@@ -306,21 +294,25 @@ class Ui:
         pygame.image.save(sub_surface, filename)    
 
     def show_laser_disconnected(self):
-        self.arduino_error_message = ERROR_LASER_DISCONNECTED
+        if self.laser.print_interrupted:
+            self.arduino_error_message = "Print interrupted. Reconnecting to the laser..."
+        else:
+            self.arduino_error_message = ERROR_LASER_DISCONNECTED
         self.show_estimated_time = False
-        self.homming_notification[0] = False
         self.repeat_mode_off()
 
     def handle_laser(self):
         if not self.laser.is_drawing():
+            was_homing = self.laser.is_homing()
             status = self.laser.check_connection()
             if status in ("NO_ARDUINO", "CONNECTING"):
                 self.show_laser_disconnected()
                 return
-            if status == "ERROR_UNEXPECTED_RESPONSE":
-                self.arduino_error_message = ERROR_UNEXPECTED_ARDUINO_RESPONSE
-            elif self.arduino_error_message == ERROR_LASER_DISCONNECTED:
-                self.arduino_error_message = None
+            self.arduino_error_message = None
+            if status == "HOMING":
+                return
+            if was_homing:
+                self.drawings_counter = 0
 
             if self.repeat[0]:
                 time.sleep(1)  # delay to make sure everything is stable
@@ -331,34 +323,15 @@ class Ui:
 
             return
         
-        # if got to here - this means laser is currently drawing, check if it finished or if there is an error
         status = self.laser.check_on_laser()
-
-        if status != "DRAWING":
-            self.laser.end_drawing()
+        if status == "SUCCESS":
             self.show_estimated_time = False
-            self.arduino_error_message = None
-
-            if status == "SUCCESS":
-                self.drawings_counter += 1
-                if self.drawings_counter >= FORCE_HOMMING_AFTER_N_DRAWS:
-                    self.logger.info(f"Automatically sending homming command after {FORCE_HOMMING_AFTER_N_DRAWS} drawings...")
-                    self.homming()
-                    self.drawings_counter = 0
-
-            if status == "RESET":
-                self.logger.error("Timeout waiting for Arduino. Stopping transmission.")
-            
-            elif status in ("NO_ARDUINO", "ERROR_ARDUINO_DISCONNECTED"):
-                self.show_laser_disconnected()
-
-            elif status == "ERROR_UNEXPECTED_RESPONSE":
-                self.logger.error("Unexpected response from Arduino. Stopping transmission.")
-                self.arduino_error_message = ERROR_UNEXPECTED_ARDUINO_RESPONSE
-
-            return
-
-        self.arduino_error_message = None
+            self.drawings_counter += 1
+            if self.drawings_counter >= FORCE_HOMMING_AFTER_N_DRAWS:
+                self.logger.info(f"Automatically sending homming command after {FORCE_HOMMING_AFTER_N_DRAWS} drawings...")
+                self.homming()
+        elif status == "NO_ARDUINO":
+            self.show_laser_disconnected()
         
 
     def render_arduino_error(self):
@@ -534,7 +507,7 @@ class Ui:
             return
         font = pygame.font.SysFont(None, int(0.03 * self.view_port[0]))
         text_color = BLACK
-        text = font.render(f"{max(self.estimated_time - time.time() + self.laser.drawing_start_time, 0):.1f}", True, text_color)
+        text = font.render(f"{max(self.estimated_time - time.monotonic() + self.laser.drawing_start_time, 0):.1f}", True, text_color)
         self.screen.blit(text, (self.buttons["print"].pos[0] + self.buttons["print"].size[0] // 2 - text.get_width() // 2, self.buttons["print"].pos[1] + self.buttons["print"].size[1] + 5))
 
     def calc_estimated_time(self):

@@ -257,7 +257,7 @@ void dc_motor_off() {
 
 // check if need to turn off DC motor
 void check_dc_motor() {
-  if (!dc_motor_stay_on && millis() - last_time_dc_motor > MAX_DC_MOTOR_TIME) {
+  if (is_dc_motor_on && !dc_motor_stay_on && millis() - last_time_dc_motor >= MAX_DC_MOTOR_TIME) {
     dc_motor_off();
   }
 }
@@ -274,7 +274,8 @@ void blink_led(uint8_t blinks_number, uint16_t on_time, uint16_t off_time){
 
 void init_drawing() {
   laser_off();
-  processing_drawing = true;
+  print_state = PrintState::DRAWING;
+  last_heartbeat = millis();
   drawing_batch = false;
   drawing_frame = false;
   point_index = 0;
@@ -289,14 +290,24 @@ void init_params() {
   param_index = 0;
 }
 
-void reset() {
+void stop_motion() {
   laser_off();
+  dc_motor_off();
+  dc_motor_stay_on = false;
   drawing_frame = false;
   rate = LASER_OFF_RATE;
-  processing_drawing = false;
   drawing_batch = false;
   point_index = 0;
+  batch_size = 0;
   is_destination_done = true;
+  digitalWrite(STEPPER_EN_PIN, HIGH);
+  print_state = PrintState::NEEDS_HOME;
+}
+
+void reset() {
+  stop_motion();
   homming();
+  go_home();
+  print_state = PrintState::IDLE;
 }
 

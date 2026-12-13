@@ -41,8 +41,10 @@ def main():
                 running = False
 
             if event.type == KEYDOWN and event.key == K_r:
-                ui.repeat = [not ui.repeat[0], 0]
-                ui.on_screen_message = REPEAT_MODE_ON_MESSAGE if ui.repeat[0] else None
+                if ui.repeat[0]:
+                    ui.repeat_mode_off()
+                else:
+                    ui.repeat_mode_on()
 
             if event.type == KEYDOWN and event.key == K_h:
                 ui.homming()
